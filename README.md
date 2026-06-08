@@ -1,0 +1,73 @@
+# idempotent-sql-migration-runner
+
+**A checksum-tracked, resume-on-failure SQL migration runner — over an injectable DB adapter.**
+
+Point it at one or more directories of `*.sql` files and it applies them in lexicographic order against your database. Every applied file is recorded in a tracking table by **filename + SHA-256**, so the runner behaves correctly no matter how many times you run it:
+
+- **Applies** new/pending files, recording the tracking row in the **same transaction** as the migration body (atomic — a file is never half-applied-and-marked).
+- **Skips** files already applied with a matching checksum.
+- **Aborts loudly** if an already-applied file's bytes changed — migrations are immutable; you add a new forward file, you don't edit a shipped one.
+- **Resumes** after a partial failure: a failed file records a `success=FALSE` row and the run **halts** (later files may depend on it), so a re-run picks up exactly where it stopped.
+
+The database connection is a small **injectable adapter** (`execute` / `fetchone` / `commit` / `rollback`), so the ordering, checksum, skip-if-applied, drift-abort, and resume logic is fully exercisable **in-process and offline** with the bundled in-memory fake. A real Postgres run uses the optional psycopg adapter.
+
+## The moat
+
+The defensible part is not "run some SQL" — it is the **safety contract around schema change**: a SHA-256 per file makes a shipped migration *immutable by detection* (a silent edit becomes a loud abort, not a re-run that diverges environments); recording the tracking row in the **same transaction** as the body makes "applied" and "recorded" inseparable; halting on the first failure makes the sequence **resumable** rather than leaving a database in an unknown partial state. That trio — immutability-by-checksum, atomic record, resume-on-halt — is what separates a migration *runner* from a migration *script*, and getting it wrong corrupts production schema in ways that are expensive to unwind. See [docs/MOAT.md](docs/MOAT.md).
+
+## Install
+
+```bash
+pip install -e .                      # core, zero runtime dependencies
+pip install -e ".[psycopg]"           # + the optional Postgres adapter
+```
+
+The core runner is pure standard library, Python 3.9+. `psycopg` is optional and only needed for the live-database adapter.
+
+## Quickstart
+
+```python
+from pathlib import Path
+from sql_migration_runner import MigrationRunner, InMemoryConnection
+
+# Discover *.sql across one or more dirs, in apply order.
+files = MigrationRunner.gather_files([
+    (Path("db/migrations"), "migrations"),
+    (Path("db/policies"), "policies"),
+])
+
+# In-memory adapter for tests; swap for the psycopg adapter in production.
+runner = MigrationRunner(
+    InMemoryConnection(),
+    tracking_table="schema_migrations",   # YOUR tracking-table name
+    idempotent_dirs={"policies"},         # dirs whose files use CREATE OR REPLACE
+)
+
+report = runner.run(files)                # or run(files, dry_run=True)
+print(report.counts)                      # {'applied': 5, 'skipped': 0, ...}
+if not report.ok:
+    print("stopped on:", report.stopped_on.path.name, report.stopped_on.status)
+```
+
+Against a live database:
+
+```python
+from sql_migration_runner.psycopg_adapter import PsycopgConnection
+
+with PsycopgConnection("postgresql://user:pass@host:5432/db") as conn:
+    MigrationRunner(conn).run(files)
+```
+
+## What's here
+
+- `MigrationRunner` — `gather_files`, `run`, `apply_one`, `ensure_tracking`, `mark_applied`
+- `RunReport` / `FileResult` — structured outcome with per-file status + halt point
+- `InMemoryConnection` — a transaction-aware fake so the logic is testable offline
+- `psycopg_adapter.PsycopgConnection` — optional, degrade-open Postgres adapter
+- `templates/000_migration_tracking.sql` — the bundled tracking-table DDL
+
+Full reference: [docs/API.md](docs/API.md). How to wire it into your project: [docs/FORKING.md](docs/FORKING.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
